@@ -1,0 +1,7 @@
+[
+  {"code":"STK001","name":"가상전자","initial_price":70000,"reference_value":72000,"volatility":0.01,"tick_size":100},
+  {"code":"STK002","name":"AI테크","initial_price":35000,"reference_value":38000,"volatility":0.025,"tick_size":100},
+  {"code":"STK003","name":"미래자동차","initial_price":120000,"reference_value":115000,"volatility":0.015,"tick_size":100},
+  {"code":"STK004","name":"바이오랩","initial_price":15000,"reference_value":18000,"volatility":0.04,"tick_size":100},
+  {"code":"STK005","name":"안정금융","initial_price":50000,"reference_value":51000,"volatility":0.007,"tick_size":100}
+]
