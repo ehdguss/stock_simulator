@@ -16,12 +16,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Mock stock TCP server")
     parser.add_argument("--host", default=settings["host"])
     parser.add_argument("--port", type=int, default=settings["port"])
+    parser.add_argument("--no-bots", action="store_true", help="기본 Bot 자동 추가 비활성화")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     market = Market(ManualMarketDataProvider(ROOT / "config/stocks.json").load_stocks(),
                     settings["initial_cash"])
     seed_liquidity(market)
-    server = TradingServer(market, args.host, args.port)
+    bot_settings = json.loads((ROOT / "config/bots.json").read_text(encoding="utf-8"))
+    if args.no_bots:
+        bot_settings['defaults'] = []
+    server = TradingServer(market, args.host, args.port, bot_settings)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

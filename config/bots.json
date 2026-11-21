@@ -1,0 +1,13 @@
+{
+  "max_bots": 20,
+  "initial_cash": 100000000,
+  "initial_shares": 200,
+  "seed": 13,
+  "defaults": [
+    {"strategy": "MARKET_MAKER", "interval": 0.5, "quantity": 30},
+    {"strategy": "RANDOM", "interval": 0.5, "quantity": 10},
+    {"strategy": "RANDOM", "interval": 0.75, "quantity": 8},
+    {"strategy": "TREND", "interval": 0.75, "quantity": 10},
+    {"strategy": "VALUE", "interval": 1.0, "quantity": 8}
+  ]
+}

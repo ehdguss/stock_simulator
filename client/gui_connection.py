@@ -1,0 +1,99 @@
+"""Tkinter를 호출하지 않고 큐로만 GUI와 통신하는 TCP 작업 스레드."""
+import queue
+import socket
+import threading
+from client.tcp_client import TradingClient
+from common.game_settings import SNAPSHOT_POLL_SECONDS
+
+
+class MarketConnection:
+    def __init__(self, host: str, port: int):
+        """명령·결과 큐와 연결 종료 상태를 초기화한다."""
+        self.host, self.port = host, port
+        self.events = queue.Queue()
+        self.commands = queue.Queue()
+        self.stop_event = threading.Event()
+        self.client = None
+        self.selected_code = None
+        self.thread = threading.Thread(target=self._run, name="gui-network", daemon=True)
+
+    def start(self) -> None:
+        """백그라운드 연결 및 조회 스레드를 시작한다."""
+        self.thread.start()
+
+    def place_order(self, data: dict, game_id: int | None = None) -> None:
+        """화면에서 입력한 주문을 통신 스레드의 큐에 제출한다."""
+        self.submit('PLACE_ORDER', data, game_id)
+
+    def cancel_order(self, order_id: str, game_id: int | None = None) -> None:
+        """선택한 주문의 취소를 통신 스레드에 요청한다."""
+        self.submit('CANCEL_ORDER', {'order_id': order_id}, game_id)
+
+    def select_stock(self, code: str) -> None:
+        """상세 조회할 종목을 작업 큐를 통해 변경한다."""
+        self.commands.put(("SELECT_STOCK", code))
+
+    def manage_bot(self, kind: str, data: dict | None = None, game_id: int | None = None) -> None:
+        """Bot 추가·중지·재개 요청을 기존 TCP 세션의 작업 큐로 전달한다."""
+        self.submit(kind, data, game_id)
+
+    def submit(self, kind: str, data: dict | None = None, game_id: int | None = None) -> None:
+        """사용자가 명령을 만든 게임 번호를 큐에 함께 보존한다."""
+        self.commands.put((kind, dict(data or {}), game_id))
+
+    def close(self) -> None:
+        """종료 신호와 소켓 shutdown으로 대기 중인 수신을 해제한다."""
+        self.stop_event.set()
+        if self.client is not None:
+            try:
+                self.client.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _request(self, kind: str, data: dict | None = None, game_id: int | None = None):
+        """서버 응답을 확인하고 업무 오류를 화면에 전달할 예외로 변환한다."""
+        response = self.client.request(kind, data, game_id=game_id)
+        if not response.get("success"):
+            error = response.get("error", {})
+            raise RuntimeError(f'{error.get("code")}: {error.get("message")}')
+        return response["data"]
+
+    def _refresh(self) -> None:
+        """서버에서 원자적인 시장 스냅샷을 받아 결과 큐에 전달한다."""
+        snapshot = self._request("GET_SNAPSHOT", {"stock_code": self.selected_code})
+        self.events.put(("update", snapshot))
+
+    def _run(self) -> None:
+        """단일 TCP 세션으로 초기화, 주기 조회, 주문을 순차 처리한다."""
+        try:
+            self.client = TradingClient(self.host, self.port)
+            if self.stop_event.is_set():
+                return
+            account = self._request("CREATE_ACCOUNT")
+            status = self._request("START_GAME")
+            self.events.put(("connected", (account, status)))
+            self._refresh()
+            while not self.stop_event.is_set():
+                try:
+                    command = self.commands.get(timeout=SNAPSHOT_POLL_SECONDS)
+                    kind, data = command[:2]
+                    game_id = command[2] if len(command) == 3 else None
+                except queue.Empty:
+                    self._refresh()
+                    continue
+                if kind == "SELECT_STOCK":
+                    self.selected_code = data
+                else:
+                    event = ('game' if kind in ('PAUSE_GAME', 'RESUME_GAME', 'END_GAME', 'NEW_GAME') else
+                             'bot' if kind in ('ADD_BOT', 'SET_BOT_ACTIVE', 'STOP_ALL_BOTS') else 'order')
+                    try:
+                        self.events.put((event, (self._request(kind, data, game_id), None)))
+                    except RuntimeError as error:
+                        self.events.put((event, (None, str(error))))
+                self._refresh()
+        except Exception as error:
+            if not self.stop_event.is_set():
+                self.events.put(("error", str(error)))
+        finally:
+            if self.client is not None:
+                self.client.close()

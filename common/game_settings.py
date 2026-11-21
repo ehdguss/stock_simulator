@@ -1,0 +1,4 @@
+"""서버와 GUI가 공유하는 기본 게임 시간과 화면 갱신 설정."""
+GAME_DURATION_SECONDS = 20 * 60
+CHART_INTERVAL_SECONDS = 5
+SNAPSHOT_POLL_SECONDS = 1.0

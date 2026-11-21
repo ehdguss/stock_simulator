@@ -1,5 +1,6 @@
 """금액과 수량은 정수로 관리하며, 예약 자산은 총잔액과 총보유량에 포함한다."""
 from dataclasses import dataclass, field
+from fractions import Fraction
 
 
 @dataclass
@@ -9,6 +10,9 @@ class Account:
     holdings: dict[str, int] = field(default_factory=dict)
     reserved_cash: int = 0
     reserved_shares: dict[str, int] = field(default_factory=dict)
+    cost_basis: dict[str, Fraction] = field(default_factory=dict)
+    realized_profit: Fraction = Fraction(0)
+    initial_equity: int | None = None
 
 
 @dataclass
