@@ -33,8 +33,16 @@ def main():
         root.update()
 
     try:
-        gui.begin_server_connection()
+        gui.begin_server_connection(('CREATE_ROOM', {'nickname': '시연 방장'}))
         wait_for(lambda: len(gui.state['stocks']) == 5)
+        assert gui.state['screen'] == 'lobby'
+        room_id = gui.state['game_status']['room_id']
+        assert room_id in gui.room_label.cget('text')
+        assert '시연 방장 (방장)' in gui.room_label.cget('text')
+        gui.show_ranking()
+        assert '1위' in gui.ranking_label.cget('text')
+        gui.start_room_button.invoke()
+        wait_for(lambda: gui.state['game_status']['status'] == 'RUNNING')
         assert gui.state['screen'] == 'dashboard'
         gui.show_stock_list()
         assert len(gui.stock_tree.get_children()) == 5
@@ -42,7 +50,7 @@ def main():
         gui.show_detail_tab('book')
         wait_for(lambda: len(gui.state['book']['asks']) == 3)
         gui.open_order_dialog('STK001', 'BUY')
-        dialog = next(w for w in root.winfo_children() if isinstance(w, gui.tk.Toplevel))
+        dialog = next(w for w in root.winfo_children() if hasattr(w, 'order_game_id'))
         next(w for w in dialog.winfo_children()
              if isinstance(w, gui.tk.Button) and w.cget('text') == '주문 전송').invoke()
         wait_for(lambda: gui.state['account']['holdings'].get('STK001') == 1)
@@ -55,8 +63,9 @@ def main():
         user = gui.state['account']['account_id']
         def mark_price(price):
             """테스트용 시세를 바꿔 평가 손익의 화면 색상을 확인한다."""
-            market.stocks['STK001']['last_price'] = price
-            return market.account_snapshot(user)
+            room_market = server.rooms[room_id].market
+            room_market.stocks['STK001']['last_price'] = price
+            return room_market.account_snapshot(user)
         for price, tag, color in ((70200, 'gain', gui.UP_RED), (70000, 'loss', gui.DOWN_BLUE)):
             gui.state['account'] = server.worker.call(mark_price, price)
             gui.refresh_dashboard()

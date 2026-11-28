@@ -25,7 +25,8 @@ def main() -> None:
     bot_settings = json.loads((ROOT / "config/bots.json").read_text(encoding="utf-8"))
     if args.no_bots:
         bot_settings['defaults'] = []
-    server = TradingServer(market, args.host, args.port, bot_settings)
+    server = TradingServer(market, args.host, args.port, bot_settings,
+                           results_path=ROOT / 'data' / 'results.sqlite3')
     try:
         server.serve_forever()
     except KeyboardInterrupt:

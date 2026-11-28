@@ -1,9 +1,11 @@
 import queue
+from threading import Thread
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 import argparse
 from client.gui_connection import MarketConnection
+from client.tcp_client import TradingClient
 from client.bot_panel import BotPanel
 from common.game_settings import GAME_DURATION_SECONDS, CHART_INTERVAL_SECONDS
 
@@ -59,6 +61,132 @@ control_hint = None
 game_control_pending = False
 end_popup = None
 new_game_button = None
+start_room_button = None
+room_label = None
+ranking_label = None
+
+
+def enter_room(join=False):
+    """닉네임과 방 코드를 입력받아 독립 게임방에 연결한다."""
+    if state['network'] is not None:
+        return
+    name = simpledialog.askstring('게임방', '닉네임을 입력하세요.', parent=root)
+    if not name or not name.strip():
+        return
+    data = {'nickname': name.strip()}
+    if join:
+        code = simpledialog.askstring('방 참가', '방 코드를 입력하세요.', parent=root)
+        if not code or not code.strip():
+            return
+        data['room_id'] = code.strip()
+    begin_server_connection(('JOIN_ROOM' if join else 'CREATE_ROOM', data))
+
+
+def leave_room():
+    """현재 연결을 종료하고 참가 대기 화면으로 돌아간다."""
+    if state['network'] is not None:
+        if state['connected']:
+            state['network'].leave()
+        else:
+            state['network'].close()
+    global game_control_pending
+    game_control_pending = False
+    state.pop('recovery', None)
+    clear_previous_game_view()
+    state.update(network=None, connected=False, game_status=None, bots=[], ranking=[],
+                 stocks=[], trades=[], orders=[], account=None, remaining=GAME_DURATION)
+    show_lobby()
+    update_game_controls()
+
+
+def reconnect_room():
+    """현재 앱 메모리에 보관한 토큰으로 이전 계좌에 복귀한다."""
+    room_id, token = state['recovery']
+    begin_server_connection(('REJOIN_ROOM', {'room_id': room_id, 'recovery_token': token}))
+
+
+def show_recent_results():
+    """별도 연결에서 최근 결과를 읽고 화면 스레드에서 순위표를 표시한다."""
+    window = tk.Toplevel(root)
+    window.title('최근 경기 결과')
+    window.geometry('650x480')
+    status = ttk.Label(window, text='결과를 불러오는 중…')
+    status.pack(pady=10)
+    selector = ttk.Combobox(window, state='readonly', width=60)
+    selector.pack(pady=6)
+    table = ttk.Treeview(window, columns=('rank', 'name', 'equity', 'return'), show='headings')
+    for key, label in zip(table['columns'], ('순위', '닉네임', '최종 자산', '수익률')):
+        table.heading(key, text=label)
+        table.column(key, width=140, anchor='center')
+    table.pack(fill='both', expand=True, padx=12, pady=12)
+    results = queue.Queue()
+
+    def fetch():
+        """서버 응답을 화면과 분리된 스레드에서 받는다."""
+        try:
+            with TradingClient(server_host, server_port) as client:
+                results.put(client.request('LIST_RESULTS'))
+        except (OSError, EOFError, ValueError) as error:
+            results.put({'success': False, 'error': {'message': str(error)}})
+
+    def render():
+        """결과가 도착하면 경기 선택 목록과 순위표를 채운다."""
+        try:
+            response = results.get_nowait()
+        except queue.Empty:
+            window.after(100, render)
+            return
+        if not response['success']:
+            status.config(text=f"조회 실패: {response['error']['message']}")
+            return
+        games = response['data']
+        status.config(text='저장된 경기 선택' if games else '저장된 경기가 없습니다.')
+        selector['values'] = [f"{index}. 방 {game['room']} · {len(game['ranking'])}명 · {game['reason']}"
+                              for index, game in enumerate(games, 1)]
+
+        def select(_event=None):
+            """선택한 경기의 확정 순위를 표시한다."""
+            table.delete(*table.get_children())
+            for row in games[selector.current()]['ranking']:
+                table.insert('', 'end', values=(row['rank'], row['nickname'], won(row['equity']),
+                                               f"{row['return_percent']:+.2f}%"))
+        if games:
+            selector.current(0)
+            selector.bind('<<ComboboxSelected>>', select)
+            select()
+
+    Thread(target=fetch, daemon=True).start()
+    window.after(100, render)
+
+
+def show_ranking():
+    """최신 순위 스냅샷을 별도 창에 표시하고 연결 중 계속 갱신한다."""
+    if not state['connected']:
+        return
+    window = tk.Toplevel(root)
+    window.title('투자 순위')
+    window.geometry('560x440')
+    title = ttk.Label(window)
+    title.pack(pady=10)
+    table = ttk.Treeview(window, columns=('rank', 'name', 'equity', 'return'), show='headings', height=16)
+    for column, label, width in zip(table['columns'], ('순위', '닉네임', '평가 자산', '수익률'), (60, 145, 145, 90)):
+        table.heading(column, text=label)
+        table.column(column, width=width, anchor='center')
+    table.pack(fill='both', expand=True, padx=12, pady=8)
+    network = state['network']
+
+    def refresh():
+        """해당 방에 연결된 동안 순위표를 다시 그린다."""
+        if state['network'] is not network:
+            window.destroy()
+            return
+        title.config(text='최종 투자 순위' if (state.get('game_status') or {}).get('ended') else '실시간 투자 순위')
+        table.delete(*table.get_children())
+        for row in state.get('ranking', []):
+            table.insert('', 'end', values=(row['rank'], row['nickname'], won(row['equity']),
+                                           f"{row['return_percent']:+.2f}%"))
+        window.after(500, refresh)
+    refresh()
 
 
 def request_new_game():
@@ -126,6 +254,7 @@ def show_end_popup():
     make_button(buttons, '메인화면으로', return_to_main, GREEN).pack(side='left', padx=6, ipadx=12, ipady=8)
     make_button(buttons, '결과 계속 보기', end_popup.destroy, '#E7F0FC').pack(side='left', padx=6, ipadx=12, ipady=8)
     make_button(end_popup, '↻ 새 게임 시작', request_new_game, GREEN).pack(pady=3, ipadx=12, ipady=5)
+    make_button(buttons, '최종 순위', show_ranking, '#E7F0FC').pack(side='left', padx=4, ipady=8)
     center_popup(end_popup, root, 460, 380)
     end_popup.deiconify()
 
@@ -155,11 +284,22 @@ def update_game_controls():
                     else ('일시정지', '#A56800') if paused else ('진행 중', '#208047'))
     game_status_label.config(text='● ' + label, fg=color)
     control_timer.config(text=clock_text(state['remaining']))
+    host = status.get('is_host', True)
+    can_control = host and not game_control_pending
     pause_button.config(text='▶ 게임 재개' if paused else 'Ⅱ 일시정지',
-                        state='normal' if running and not game_control_pending else 'disabled')
-    end_button.config(state='normal' if running and not game_control_pending else 'disabled')
+                        state='normal' if running and can_control else 'disabled')
+    end_button.config(state='normal' if running and can_control else 'disabled')
     if new_game_button is not None:
-        new_game_button.config(state='normal' if connected and ended and not game_control_pending else 'disabled')
+        new_game_button.config(state='normal' if connected and ended and can_control else 'disabled')
+    if start_room_button is not None:
+        start_room_button.config(state='normal' if connected and not status.get('started') and can_control else 'disabled')
+        members = ', '.join(m['nickname'] + (' (방장)' if m['is_host'] else '')
+                            + (' · 재접속 대기' if not m.get('connected', True) else '')
+                            for m in status.get('members', []))
+        room_label.config(text=f"방 {status['room_id']} · {members}" if connected and status.get('room_id') else '')
+        my_id = (state.get('account') or {}).get('account_id')
+        row = next((r for r in state.get('ranking', []) if r['account_id'] == my_id), None)
+        ranking_label.config(text=f"내 순위 {row['rank']}위" if connected and row else '')
     hint = ('결과를 확인하거나 새 게임을 시작하세요. 새 게임은 모든 참가자의 이전 기록을 초기화합니다.' if ended else
             '시간과 사용자·Bot 거래가 멈췄습니다. 주문 취소와 조회는 가능합니다.' if paused else
             '일시정지와 종료는 같은 시장의 모든 참가자에게 적용됩니다.' if connected else
@@ -184,6 +324,9 @@ def request_game_control(kind):
     global game_control_pending
     if not state['connected'] or state['network'] is None or game_control_pending:
         return
+    if not (state.get('game_status') or {}).get('is_host', True):
+        show_error('게임 제어', '방장만 게임을 제어할 수 있습니다.')
+        return
     if kind == 'END_GAME' and not messagebox.askyesno(
             '게임 종료', '모든 참가자의 게임을 종료할까요?\n미체결 주문은 취소되고 최종 자산은 보존됩니다.\n종료 후에는 재개할 수 없습니다.', parent=root):
         return
@@ -204,6 +347,9 @@ def toggle_game_pause():
 def send_bot_command(kind, data):
     """연결된 네트워크 스레드에 Bot 관리 명령을 제출한다."""
     if state['network'] is not None and state['connected']:
+        if not (state.get('game_status') or {}).get('is_host', True):
+            show_error('Bot 관리', '방장만 Bot을 관리할 수 있습니다.')
+            return
         state['network'].manage_bot(kind, data, (state.get('game_status') or {}).get('game_id'))
 
 
@@ -354,17 +500,23 @@ def show_lobby():
                  font=('맑은 고딕', 10), wraplength=260).pack(padx=14, pady=10)
         make_button(right, '↻ 새 게임 시작', request_new_game, GREEN, TEXT, 12).pack(fill='x', padx=14, ipady=8)
     button_text = '최종 결과 보기' if ended else '거래 화면으로 돌아가기' if state['connected'] else '▶  20분 게임 시작'
+    if not state['connected']:
+        if state.get('recovery'):
+            make_button(right, '이전 방 다시 연결', reconnect_room, GREEN).pack(fill='x', padx=14, pady=4)
+        make_button(right, '방 만들기', enter_room, GREEN).pack(fill='x', padx=14, pady=6, ipady=6)
+        make_button(right, '방 코드로 참가', lambda: enter_room(True), '#E7F0FC').pack(fill='x', padx=14, ipady=6)
+        button_text = '기본 시장 빠른 시작'
     make_button(right, button_text, continue_game_screen,
                 GREEN, "#172017", 16, activebackground=GREEN_ACTIVE
                 ).pack(side="bottom", fill="x", padx=14, pady=18, ipady=13)
 
 
-def begin_server_connection():
+def begin_server_connection(room_request=None):
     """중복 연결을 방지하고 사용자 요청으로 서버 연결을 시작한다."""
     if state["network"] is not None:
         return
     status_text.config(text="● 서버 연결 중...")
-    connection = MarketConnection(server_host, server_port)
+    connection = MarketConnection(server_host, server_port, room_request)
     state["network"] = connection
     connection.start()
 
@@ -382,8 +534,11 @@ def poll_network_events():
                 break
             if kind == "connected":
                 on_connected(*payload)
+            elif kind == 'recovery':
+                state['recovery'] = payload
             elif kind == "update":
                 state['bots'] = payload.get('bots', [])
+                state['ranking'] = payload.get('ranking', [])
                 if payload["stock_code"] != state.get("selected_stock_code"):
                     payload["book"] = {"asks": [], "bids": []}
                 on_market_update(payload["stocks"], payload["trades"], payload["account"],
@@ -409,17 +564,22 @@ def poll_network_events():
 def on_connected(account, game_status):
     """서버가 발급한 계좌와 게임 상태를 반영하고 계좌 화면으로 이동한다."""
     state["connected"] = True
+    if game_status.get('room_id') == 'default':
+        state.pop('recovery', None)
     state["account"] = account
     state["game_status"] = game_status
     state["remaining"] = game_status.get("remaining_seconds", GAME_DURATION)
     state["game_start_epoch"] = game_status.get("started_at")
     state["game_end_handled"] = False
     status_text.config(text=f'● 서버 연결 완료 · {account["account_id"]}')
-    pending = [] if game_status.get('ended') else list(state['pending_bots'])
+    pending = [] if game_status.get('ended') or not game_status.get('is_host', True) else list(state['pending_bots'])
     state['pending_bots'].clear()
     for spec in pending:
         send_bot_command('ADD_BOT', spec)
-    show_account_dashboard()
+    if game_status.get('started'):
+        show_account_dashboard()
+    else:
+        show_lobby()
     update_timer_labels()
     update_game_controls()
 
@@ -434,8 +594,11 @@ def on_game_control_result(result, error):
         if result.get('game_id') != (state.get('game_status') or {}).get('game_id'):
             status_text.config(text='● 새 게임의 계좌와 시장 정보를 불러오는 중...')
             return
+        started_now = result.get('started') and not (state.get('game_status') or {}).get('started')
         state['game_status'] = result
         state['remaining'] = result['remaining_seconds']
+        if started_now and state['screen'] == 'lobby':
+            show_account_dashboard()
         update_timer_labels()
     update_game_controls()
 
@@ -448,6 +611,13 @@ def on_network_error(error):
         network.close()
     state["network"] = None
     state["connected"] = False
+    if error.startswith('RECOVERY_EXPIRED:'):
+        state.pop('recovery', None)
+    reservations = list(state['pending_bots'])
+    clear_previous_game_view()
+    state.update(game_status=None, account=None, stocks=[], trades=[], orders=[],
+                 bots=[], ranking=[], remaining=GAME_DURATION, pending_bots=reservations)
+    refresh_bot_views()
     global game_control_pending
     game_control_pending = False
     update_game_controls()
@@ -482,6 +652,7 @@ def on_market_update(stocks_data, trades_data, account_data, book_data=None,
     if isinstance(book_data, dict):
         state["book"] = book_data
     if isinstance(game_status, dict):
+        started_now = game_status.get('started') and not (state.get('game_status') or {}).get('started')
         state["game_status"] = game_status
         state["remaining"] = game_status.get("remaining_seconds", state["remaining"])
         state["game_start_epoch"] = game_status.get("started_at")
@@ -490,6 +661,8 @@ def on_market_update(stocks_data, trades_data, account_data, book_data=None,
         if game_status.get("ended") and not state["game_end_handled"]:
             finish_game_from_server()
             return
+        if started_now and state['screen'] == 'lobby':
+            show_account_dashboard()
     if changed:
         show_account_dashboard()
         update_game_controls()
@@ -1232,6 +1405,7 @@ def initialize_ui(host="127.0.0.1", port=5000):
     global bot_summary_label
     global pause_button, end_button, game_status_label, control_timer, control_hint
     global new_game_button
+    global start_room_button, room_label, ranking_label
     server_host, server_port = host, port
     root = tk.Tk()
     root.title("모의 주식 투자 게임")
@@ -1266,11 +1440,20 @@ def initialize_ui(host="127.0.0.1", port=5000):
                                 font=('맑은 고딕', 10))
     bot_summary_label.pack(side='right', padx=8)
     make_button(topbar, '메인화면', return_to_main, '#E7F0FC', TEXT, 10).pack(side='right', padx=8, pady=10)
+    make_button(topbar, '최근 경기 결과', show_recent_results, '#E7F0FC', TEXT, 10).pack(side='right', padx=8, pady=10)
 
     controls = tk.Frame(root, bg='#E8EEF5', padx=20, pady=8)
     controls.pack(fill='x')
     row = tk.Frame(controls, bg='#E8EEF5')
     row.pack(fill='x')
+    room_label = tk.Label(controls, bg='#E8EEF5', anchor='w', wraplength=900)
+    room_label.pack(fill='x')
+    ranking_label = tk.Label(row, bg='#E8EEF5')
+    ranking_label.pack(side='left')
+    make_button(row, '순위 보기', show_ranking, '#E7F0FC').pack(side='right', padx=4)
+    make_button(row, '방 나가기', leave_room, '#E7F0FC').pack(side='right', padx=4)
+    start_room_button = make_button(row, '게임 시작', lambda: request_game_control('START_GAME'), GREEN)
+    start_room_button.pack(side='right', padx=4)
     game_status_label = tk.Label(row, bg='#E8EEF5', font=('맑은 고딕', 12, 'bold'))
     game_status_label.pack(side='left')
     control_timer = tk.Label(row, bg='#E8EEF5', font=('맑은 고딕', 18, 'bold'), fg=TEXT)

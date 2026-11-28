@@ -7,9 +7,10 @@ from common.game_settings import SNAPSHOT_POLL_SECONDS
 
 
 class MarketConnection:
-    def __init__(self, host: str, port: int):
+    def __init__(self, host: str, port: int, room_request: tuple | None = None):
         """명령·결과 큐와 연결 종료 상태를 초기화한다."""
         self.host, self.port = host, port
+        self.room_request = room_request
         self.events = queue.Queue()
         self.commands = queue.Queue()
         self.stop_event = threading.Event()
@@ -50,6 +51,10 @@ class MarketConnection:
             except OSError:
                 pass
 
+    def leave(self) -> None:
+        """서버에 명시적 퇴장을 전달한 뒤 TCP 연결을 닫는다."""
+        self.submit('LEAVE_ROOM')
+
     def _request(self, kind: str, data: dict | None = None, game_id: int | None = None):
         """서버 응답을 확인하고 업무 오류를 화면에 전달할 예외로 변환한다."""
         response = self.client.request(kind, data, game_id=game_id)
@@ -69,8 +74,13 @@ class MarketConnection:
             self.client = TradingClient(self.host, self.port)
             if self.stop_event.is_set():
                 return
-            account = self._request("CREATE_ACCOUNT")
-            status = self._request("START_GAME")
+            if self.room_request:
+                joined = self._request(*self.room_request)
+                account, status = joined['account'], joined['game_status']
+                self.events.put(('recovery', (status['room_id'], joined['recovery_token'])))
+            else:
+                account = self._request("CREATE_ACCOUNT")
+                status = self._request("START_GAME")
             self.events.put(("connected", (account, status)))
             self._refresh()
             while not self.stop_event.is_set():
@@ -83,8 +93,11 @@ class MarketConnection:
                     continue
                 if kind == "SELECT_STOCK":
                     self.selected_code = data
+                elif kind == 'LEAVE_ROOM':
+                    self._request(kind)
+                    return
                 else:
-                    event = ('game' if kind in ('PAUSE_GAME', 'RESUME_GAME', 'END_GAME', 'NEW_GAME') else
+                    event = ('game' if kind in ('START_GAME', 'PAUSE_GAME', 'RESUME_GAME', 'END_GAME', 'NEW_GAME') else
                              'bot' if kind in ('ADD_BOT', 'SET_BOT_ACTIVE', 'STOP_ALL_BOTS') else 'order')
                     try:
                         self.events.put((event, (self._request(kind, data, game_id), None)))
