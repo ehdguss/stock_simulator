@@ -1,6 +1,6 @@
 # TCP 프로토콜
 
-입력 보완: request_id는 1~128자 문자열이어야 하며 잘못된 ID는 INVALID_REQUEST와 null 요청 ID로 응답합니다. NaN·Infinity 같은 비표준 JSON 숫자는 거절합니다. 전송할 응답이 1 MiB를 넘으면 RESPONSE_TOO_LARGE를 반환하고 연결은 유지합니다. 큰 주문·거래 기록을 위한 페이지 조회는 아직 제공하지 않습니다.
+입력 보완: request_id는 1~128자 문자열이어야 하며 잘못된 ID는 INVALID_REQUEST와 null 요청 ID로 응답합니다. NaN·Infinity 같은 비표준 JSON 숫자는 거절합니다. 전송할 응답이 1 MiB를 넘으면 RESPONSE_TOO_LARGE를 반환하고 연결은 유지합니다.
 
 GUI 변경 요청은 입력한 화면의 game_id를 큐에 함께 보관합니다. 이후 새로운 게임의 스냅샷을 받아도 대기 중이던 명령의 번호는 바꾸지 않아 서버에서 이전 게임 요청을 거절할 수 있습니다.
 
@@ -23,6 +23,7 @@ GUI 변경 요청은 입력한 화면의 game_id를 큐에 함께 보관합니�
 | PLACE_ORDER | stock_code, side, order_type, quantity, price | 예 |
 | CANCEL_ORDER | order_id | 예 |
 | GET_ORDERS / GET_TRADES | {} | 예; 본인 기록만 |
+| GET_PARTICIPANT_TRADES | participant_id, cursor (선택) | 예; 같은 방의 참가자 체결 |
 | GET_GAME_STATUS | {} | 아니오 |
 | START_GAME | {} | 예; 공유 20분 타이머를 최초 한 번 시작 |
 | PAUSE_GAME | {} | 예; 시간과 모든 신규 주문 정지 |
@@ -47,6 +48,8 @@ Bot 전략 코드는 `MARKET_MAKER`, `RANDOM`, `TREND`, `VALUE`입니다. ADD_BO
 GET_SNAPSHOT에는 `bots` 배열을 추가했습니다. 각 항목은 `bot_id`, `strategy`, `name`, `active`, `interval`, `quantity`, `cycles`, `order_count`, `filled_quantity`, `cash`, `total_equity`, `last_error`, `stop_reason`을 포함합니다. 체결 수량은 상대 주문에 의해 체결된 경우까지 합산한 누적 주식 수입니다. 기본 자동 Bot은 최초 START_GAME에서만 추가되며 재접속으로 중복 생성하지 않습니다. 현재 Bot 관리 권한은 기본 시장의 모든 연결 계좌에 공유됩니다.
 
 체결에는 `timestamp`(Unix 초)가 포함됩니다. 공개 체결은 `trade_id`, `stock_code`, `price`, `quantity`, `timestamp`만 반환합니다. GET_SNAPSHOT의 공개 체결은 최근 5,000건으로 제한됩니다. 스냅샷 응답 필드는 `stocks`, `trades`, `account`, `orders`, `book`, `stock_code`, `game_status`입니다.
+
+`GET_PARTICIPANT_TRADES`의 `participant_id`는 같은 방의 `GET_SNAPSHOT` 응답에서 `ranking` 항목의 `account_id`를 사용합니다. 응답에는 최신순으로 최대 100건의 `trades`와 다음 페이지의 `next_cursor`가 있습니다. 각 기록은 공개 체결 정보와 선택한 참가자 기준의 `side`(`BUY` 또는 `SELL`)를 담습니다. 다음 페이지에는 `next_cursor`를 `cursor`로 전달합니다. 마지막 페이지의 `next_cursor`는 null입니다. 조회 요청의 최상위 `game_id`가 현재 게임과 다르면 `GAME_CHANGED`로 응답합니다.
 
 게임 상태는 `started`, `ended`, `started_at`, `ends_at`, `remaining_seconds`를 포함합니다. 게임 시작 전에는 기존 콘솔의 자유 거래를 허용합니다. START_GAME 이후에는 모든 사용자에게 같은 타이머가 적용되며, 종료 후 PLACE_ORDER는 GAME_FINISHED로 거절됩니다. 조회와 기존 주문 취소는 가능합니다. 시간 판정에는 단조 시계를 사용하며, 새 게임 시작 버튼으로 서버 재시작 없이 초기화할 수 있습니다.
 

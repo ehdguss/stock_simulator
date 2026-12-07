@@ -1,4 +1,5 @@
 import queue
+from datetime import datetime
 from threading import Thread
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
@@ -62,8 +63,13 @@ game_control_pending = False
 end_popup = None
 new_game_button = None
 start_room_button = None
+room_code_row = None
+room_code = None
 room_label = None
 ranking_label = None
+participant_trades_button = None
+participant_trades_window = None
+connection_note = ''
 
 
 def enter_room(join=False):
@@ -103,6 +109,11 @@ def reconnect_room():
     """현재 앱 메모리에 보관한 토큰으로 이전 계좌에 복귀한다."""
     room_id, token = state['recovery']
     begin_server_connection(('REJOIN_ROOM', {'room_id': room_id, 'recovery_token': token}))
+
+
+def copy_room_code():
+    root.clipboard_clear()
+    root.clipboard_append(room_code.get())
 
 
 def show_recent_results():
@@ -189,6 +200,115 @@ def show_ranking():
     refresh()
 
 
+def show_participant_trades():
+    """같은 경기의 참가자를 골라 체결 기록을 최신순으로 조회한다."""
+    global participant_trades_window
+    if not state['connected']:
+        return
+    if participant_trades_window is not None and participant_trades_window.winfo_exists():
+        participant_trades_window.lift()
+        return
+
+    network = state['network']
+    game_id = state['game_status']['game_id']
+    own_id = state['account']['account_id']
+    window = participant_trades_window = tk.Toplevel(root)
+    window.title('참가자 거래 기록')
+    window.geometry('720x460')
+    window.minsize(570, 300)
+
+    controls = ttk.Frame(window)
+    controls.pack(fill='x', padx=14, pady=(14, 8))
+    ttk.Label(controls, text='참가자').pack(side='left', padx=(0, 8))
+    selector = ttk.Combobox(controls, state='readonly', width=26)
+    selector.pack(side='left')
+    latest = ttk.Button(controls, text='새로고침')
+    latest.pack(side='left', padx=8)
+
+    body = ttk.Frame(window)
+    body.pack(fill='both', expand=True, padx=14)
+    columns = ('time', 'stock', 'side', 'price', 'quantity', 'amount')
+    table = ttk.Treeview(body, columns=columns, show='headings', style='Market.Treeview')
+    for column, label, width, anchor in (
+        ('time', '체결 시간', 85, 'center'), ('stock', '종목', 140, 'w'),
+        ('side', '구분', 58, 'center'), ('price', '체결가', 90, 'e'),
+        ('quantity', '수량', 65, 'e'), ('amount', '체결 금액', 105, 'e'),
+    ):
+        table.heading(column, text=label)
+        table.column(column, width=width, anchor=anchor)
+    scroll = ttk.Scrollbar(body, orient='vertical', command=table.yview)
+    scroll.pack(side='right', fill='y')
+    table.configure(yscrollcommand=scroll.set)
+    table.pack(side='left', fill='both', expand=True)
+
+    footer = ttk.Frame(window)
+    footer.pack(fill='x', padx=14, pady=10)
+    status = ttk.Label(footer)
+    status.pack(side='left')
+    older = ttk.Button(footer, text='이전 기록 더 보기', state='disabled')
+    older.pack(side='right')
+    next_cursor = None
+    participants = {}
+
+    def load(cursor=None):
+        nonlocal next_cursor, participants
+        if cursor is None:
+            table.delete(*table.get_children())
+            next_cursor = None
+            names = sorted((row['nickname'], row['account_id']) for row in state.get('ranking', [])
+                           if row['account_id'] != own_id)
+            participants = dict(names)
+            selector['values'] = tuple(participants)
+            if selector.get() not in participants:
+                selector.set(next(iter(participants), ''))
+
+        participant_id = participants.get(selector.get())
+        if participant_id is None:
+            status.config(text='아직 다른 참가자가 없습니다.')
+            older.config(state='disabled')
+            return
+
+        status.config(text='체결 기록을 불러오는 중…')
+        selector.config(state='disabled')
+        latest.config(state='disabled')
+        older.config(state='disabled')
+        response = network.fetch_participant_trades(participant_id, cursor, game_id)
+
+        def render():
+            nonlocal next_cursor
+            if not window.winfo_exists():
+                return
+            try:
+                result, error = response.get_nowait()
+            except queue.Empty:
+                root.after(80, render)
+                return
+            selector.config(state='readonly')
+            latest.config(state='normal')
+            if error:
+                status.config(text=f'거래 기록 조회 실패 · {error}')
+            else:
+                stock_names = {stock['code']: stock['name'] for stock in state['stocks']}
+                for trade in result['trades']:
+                    code = trade['stock_code']
+                    quantity, price = trade['quantity'], trade['price']
+                    table.insert('', 'end', values=(datetime.fromtimestamp(trade['timestamp']).strftime('%H:%M:%S'),
+                                                   stock_names.get(code, code),
+                                                   '매수' if trade['side'] == 'BUY' else '매도',
+                                                   won(price), f'{quantity:,}주', won(price * quantity)))
+                next_cursor = result['next_cursor']
+                count = len(table.get_children())
+                status.config(text=f'체결 {count:,}건 표시 중' if count else '선택한 참가자의 체결 기록이 없습니다.')
+            older.config(state='normal' if next_cursor is not None else 'disabled')
+
+        root.after(80, render)
+
+    selector.bind('<<ComboboxSelected>>', lambda _event: load())
+    latest.config(command=load)
+    older.config(command=lambda: load(next_cursor))
+    load()
+
+
 def request_new_game():
     """종료된 게임의 기록을 초기화하고 연결을 유지한 새 게임 시작을 요청한다."""
     request_game_control('NEW_GAME')
@@ -196,10 +316,13 @@ def request_new_game():
 
 def clear_previous_game_view():
     """다른 참가자가 시작한 경우에도 이전 결과 팝업과 화면 선택 상태를 정리한다."""
-    global end_popup
+    global end_popup, participant_trades_window
     if end_popup is not None and end_popup.winfo_exists():
         end_popup.destroy()
     end_popup = None
+    if participant_trades_window is not None and participant_trades_window.winfo_exists():
+        participant_trades_window.destroy()
+    participant_trades_window = None
     # 이전 게임에서 열어 둔 주문 창으로 새 게임에 주문하지 않도록 닫는다.
     for window in root.winfo_children():
         if isinstance(window, tk.Toplevel) and hasattr(window, 'order_game_id'):
@@ -281,7 +404,8 @@ def update_game_controls():
     if game_status_label is None:
         return
     label, color = (('연결 대기', MUTED) if not connected else ('게임 종료', SELL_RED) if ended
-                    else ('일시정지', '#A56800') if paused else ('진행 중', '#208047'))
+                    else ('일시정지', '#A56800') if paused else ('진행 중', '#208047') if running
+                    else ('참가 대기', MUTED))
     game_status_label.config(text='● ' + label, fg=color)
     control_timer.config(text=clock_text(state['remaining']))
     host = status.get('is_host', True)
@@ -289,6 +413,7 @@ def update_game_controls():
     pause_button.config(text='▶ 게임 재개' if paused else 'Ⅱ 일시정지',
                         state='normal' if running and can_control else 'disabled')
     end_button.config(state='normal' if running and can_control else 'disabled')
+    participant_trades_button.config(state='normal' if connected else 'disabled')
     if new_game_button is not None:
         new_game_button.config(state='normal' if connected and ended and can_control else 'disabled')
     if start_room_button is not None:
@@ -296,7 +421,16 @@ def update_game_controls():
         members = ', '.join(m['nickname'] + (' (방장)' if m['is_host'] else '')
                             + (' · 재접속 대기' if not m.get('connected', True) else '')
                             for m in status.get('members', []))
-        room_label.config(text=f"방 {status['room_id']} · {members}" if connected and status.get('room_id') else '')
+        code = status.get('room_id', '') if connected else ''
+        if code == 'default':
+            code = ''
+        if room_code.get() != code:
+            room_code.set(code)
+            if code:
+                room_code_row.pack(fill='x', before=game_status_label.master, pady=(0, 4))
+            else:
+                room_code_row.pack_forget()
+        room_label.config(text=members)
         my_id = (state.get('account') or {}).get('account_id')
         row = next((r for r in state.get('ranking', []) if r['account_id'] == my_id), None)
         ranking_label.config(text=f"내 순위 {row['rank']}위" if connected and row else '')
@@ -473,6 +607,10 @@ def show_lobby():
                   "[안내] Bot 관리에서 추가를 예약하거나 실행 중인 Bot을 관리하세요.",
              bg="#F0F1F3", fg="#42464D", justify="left", anchor="nw",
              font=("맑은 고딕", 9), padx=14, pady=12).pack(fill="both", expand=True)
+
+    if connection_note:
+        tk.Label(info, text=connection_note, bg='#F0F1F3', fg=TEXT, anchor='w', justify='left',
+                 wraplength=550, padx=14, pady=8).pack(fill='x')
 
     if state['connected'] and not (state.get('game_status') or {}).get('ended'):
         tk.Label(info, text='메인화면에서도 게임은 유지됩니다. 거래 화면으로 돌아가거나 상단에서 일시정지·종료하세요.',
@@ -1399,14 +1537,16 @@ def on_close():
 
 
 
-def initialize_ui(host="127.0.0.1", port=5000):
+def initialize_ui(host="127.0.0.1", port=5000, *, server_note=''):
     """화면과 공통 위젯을 초기화하며 import만 할 때는 창을 생성하지 않는다."""
     global root, style, topbar, main_area, statusbar, status_text, server_host, server_port
     global bot_summary_label
     global pause_button, end_button, game_status_label, control_timer, control_hint
     global new_game_button
-    global start_room_button, room_label, ranking_label
+    global start_room_button, room_code_row, room_code, room_label, ranking_label, connection_note
+    global participant_trades_button
     server_host, server_port = host, port
+    connection_note = server_note
     root = tk.Tk()
     root.title("모의 주식 투자 게임")
     root.geometry("1180x840")
@@ -1444,13 +1584,21 @@ def initialize_ui(host="127.0.0.1", port=5000):
 
     controls = tk.Frame(root, bg='#E8EEF5', padx=20, pady=8)
     controls.pack(fill='x')
+    room_code_row = tk.Frame(controls, bg='#E8EEF5')
+    room_code = tk.StringVar(master=root)
+    tk.Label(room_code_row, text='방 코드', bg='#E8EEF5').pack(side='left', padx=(0, 6))
+    ttk.Entry(room_code_row, textvariable=room_code, state='readonly', width=11,
+              justify='center').pack(side='left')
+    ttk.Button(room_code_row, text='복사', command=copy_room_code, width=5).pack(side='left', padx=6)
+    room_label = tk.Label(room_code_row, bg='#E8EEF5', anchor='w', justify='left', wraplength=720)
+    room_label.pack(side='left', fill='x', expand=True)
     row = tk.Frame(controls, bg='#E8EEF5')
     row.pack(fill='x')
-    room_label = tk.Label(controls, bg='#E8EEF5', anchor='w', wraplength=900)
-    room_label.pack(fill='x')
     ranking_label = tk.Label(row, bg='#E8EEF5')
     ranking_label.pack(side='left')
     make_button(row, '순위 보기', show_ranking, '#E7F0FC').pack(side='right', padx=4)
+    participant_trades_button = make_button(row, '참가자 거래 기록', show_participant_trades, '#E7F0FC')
+    participant_trades_button.pack(side='right', padx=4)
     make_button(row, '방 나가기', leave_room, '#E7F0FC').pack(side='right', padx=4)
     start_room_button = make_button(row, '게임 시작', lambda: request_game_control('START_GAME'), GREEN)
     start_room_button.pack(side='right', padx=4)

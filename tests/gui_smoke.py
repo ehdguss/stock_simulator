@@ -2,6 +2,7 @@
 import threading
 import time
 from client import gui
+from client.tcp_client import TradingClient
 from market.liquidity_provider import seed_liquidity
 from server.tcp_server import TradingServer
 from tests.test_system import new_market
@@ -19,6 +20,7 @@ def main():
     root.report_callback_exception = lambda *args: errors.append(str(args))
     gui.messagebox.showinfo = lambda *args, **kwargs: None
     gui.messagebox.showerror = lambda *args, **kwargs: errors.append(str(args))
+    guest = TradingClient(*server.address)
 
     def wait_for(predicate):
         """실제 화면 이벤트를 처리하면서 기대한 상태가 될 때까지 기다린다."""
@@ -37,10 +39,23 @@ def main():
         wait_for(lambda: len(gui.state['stocks']) == 5)
         assert gui.state['screen'] == 'lobby'
         room_id = gui.state['game_status']['room_id']
-        assert room_id in gui.room_label.cget('text')
+        assert gui.room_code.get() == room_id
         assert '시연 방장 (방장)' in gui.room_label.cget('text')
+        entry = next(w for w in gui.room_code_row.winfo_children() if isinstance(w, gui.ttk.Entry))
+        assert entry.instate(['readonly'])
+        entry.event_generate('<ButtonPress-1>', x=3, y=8)
+        entry.event_generate('<B1-Motion>', x=entry.winfo_width() - 3, y=8)
+        entry.event_generate('<ButtonRelease-1>', x=entry.winfo_width() - 3, y=8)
+        gui.update_game_controls()
+        assert entry.selection_present()
+        entry.event_generate('<<Copy>>')
+        assert root.clipboard_get() == room_id
+        next(w for w in gui.room_code_row.winfo_children() if isinstance(w, gui.ttk.Button)).invoke()
+        assert root.clipboard_get() == room_id
         gui.show_ranking()
         assert '1위' in gui.ranking_label.cget('text')
+        joined = guest.request('JOIN_ROOM', {'room_id': room_id, 'nickname': '시연 참가자'})
+        assert joined['success']
         gui.start_room_button.invoke()
         wait_for(lambda: gui.state['game_status']['status'] == 'RUNNING')
         assert gui.state['screen'] == 'dashboard'
@@ -82,9 +97,21 @@ def main():
         gui.cancel_selected_order()
         wait_for(lambda: any(o['order_id'] == order['order_id'] and o['status'] == 'CANCELLED'
                              for o in gui.state['orders']))
+        traded = guest.request('PLACE_ORDER', {'stock_code': 'STK002', 'side': 'BUY',
+                                               'order_type': 'MARKET', 'quantity': 2})
+        assert traded['data']['filled_quantity'] == 2
+        gui.participant_trades_button.invoke()
+        window = gui.participant_trades_window
+        selector = next(w for w in window.winfo_children()[0].winfo_children() if isinstance(w, gui.ttk.Combobox))
+        table = next(w for w in window.winfo_children()[1].winfo_children() if isinstance(w, gui.ttk.Treeview))
+        wait_for(lambda: len(table.get_children()) == 1)
+        assert selector.get() == '시연 참가자'
+        values = table.item(table.get_children()[0], 'values')
+        assert values[2] == '매수' and values[4] == '2주'
         assert not errors, errors
-        print('PASS: Tk lobby, dashboard, stocks, book, buy, chart, cancel and equity')
+        print('PASS: Tk lobby, dashboard, stocks, book, buy, chart, cancel, equity and participant trades')
     finally:
+        guest.close()
         network = gui.state.get('network')
         gui.on_close()
         if network:

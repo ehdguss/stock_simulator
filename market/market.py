@@ -8,6 +8,10 @@ from market.models import Account, Order, MarketError
 from market.order_book import OrderBook
 
 
+PUBLIC_TRADE_FIELDS = ('trade_id', 'stock_code', 'price', 'quantity', 'timestamp', 'game_elapsed_seconds')
+PARTICIPANT_TRADES_PAGE_SIZE = 100
+
+
 def positive_int(value: object, name: str) -> int:
     """값이 bool을 제외한 양의 정수인지 확인하고 잘못된 값은 거절한다."""
     if type(value) is not int or value <= 0:
@@ -134,8 +138,26 @@ class Market:
         """차트용 체결 정보를 반환하며 거래 당사자 계좌는 공개하지 않는다."""
         if type(limit) is not int or not 1 <= limit <= 5000:
             raise MarketError("INVALID_REQUEST", "limit must be an integer from 1 to 5000")
-        return [{k: t[k] for k in ("trade_id", "stock_code", "price", "quantity", "timestamp", "game_elapsed_seconds")}
-                for t in self.trades[-limit:]]
+        return [{key: trade[key] for key in PUBLIC_TRADE_FIELDS} for trade in self.trades[-limit:]]
+
+    def participant_trades(self, participant_id: str, cursor: int | None = None) -> dict:
+        """참가자의 체결을 최신순으로 읽고 다음 페이지의 시작 위치를 반환한다."""
+        if cursor is None:
+            cursor = len(self.trades)
+        elif type(cursor) is not int or not 0 <= cursor <= len(self.trades):
+            raise MarketError('INVALID_REQUEST', 'Invalid trade history cursor')
+
+        page = []
+        for index in range(cursor - 1, -1, -1):
+            trade = self.trades[index]
+            if participant_id not in (trade['buyer'], trade['seller']):
+                continue
+            if len(page) == PARTICIPANT_TRADES_PAGE_SIZE:
+                return {'trades': page, 'next_cursor': index + 1}
+            row = {key: trade[key] for key in PUBLIC_TRADE_FIELDS}
+            row['side'] = 'BUY' if trade['buyer'] == participant_id else 'SELL'
+            page.append(row)
+        return {'trades': page, 'next_cursor': None}
 
     def reset_game(self, player_ids: set[str]) -> None:
         """연결 계좌의 식별자는 유지하고 이전 게임의 시장·자산·기록·시간을 초기화한다."""

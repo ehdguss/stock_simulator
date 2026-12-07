@@ -9,6 +9,42 @@ class RoomTests(unittest.TestCase):
     tearDown = test_system.NetworkTests.tearDown
     client = test_system.NetworkTests.client
 
+    def test_participant_trades_are_scoped_and_paginated(self):
+        with self.client() as host, self.client() as guest, self.client() as other, self.client() as anonymous:
+            room = host.request('CREATE_ROOM', {'nickname': '방장'})['data']
+            joined = guest.request('JOIN_ROOM', {'nickname': '참가자', 'room_id': room['game_status']['room_id']})
+            target = {'participant_id': joined['data']['account']['account_id']}
+            other.request('CREATE_ROOM', {'nickname': '다른 방'})
+            self.assertEqual(other.request('GET_PARTICIPANT_TRADES', target)['error']['code'], 'PARTICIPANT_NOT_FOUND')
+            self.assertEqual(anonymous.request('GET_PARTICIPANT_TRADES', target)['error']['code'], 'NO_ACCOUNT')
+            self.assertEqual(host.request('GET_PARTICIPANT_TRADES', {'participant_id': []})['error']['code'],
+                             'PARTICIPANT_NOT_FOUND')
+            self.assertEqual(host.request('GET_PARTICIPANT_TRADES', target)['data']['trades'], [])
+            self.assertTrue(host.request('START_GAME')['success'])
+
+            order = {'stock_code': 'STK001', 'order_type': 'MARKET', 'quantity': 1}
+            for _ in range(52):
+                for side in ('BUY', 'SELL'):
+                    self.assertEqual(guest.request('PLACE_ORDER', {**order, 'side': side})['data']['filled_quantity'], 1)
+            first = host.request('GET_PARTICIPANT_TRADES', target)['data']
+            self.assertEqual(len(first['trades']), 100)
+            self.assertEqual([row['side'] for row in first['trades'][:2]], ['SELL', 'BUY'])
+            self.assertNotIn('buyer', first['trades'][0])
+            self.assertNotIn('seller', first['trades'][0])
+
+            self.assertEqual(guest.request('PLACE_ORDER', {**order, 'side': 'BUY'})['data']['filled_quantity'], 1)
+            self.assertEqual(host.request('GET_PARTICIPANT_TRADES', {**target, 'cursor': True})['error']['code'],
+                             'INVALID_REQUEST')
+            self.assertTrue(host.request('END_GAME')['success'])
+            old_page = host.request('GET_PARTICIPANT_TRADES', {**target, 'cursor': first['next_cursor']})['data']
+            self.assertIsNone(old_page['next_cursor'])
+            self.assertEqual([row['trade_id'] for row in first['trades'] + old_page['trades']],
+                             [f'trade-{index}' for index in range(104, 0, -1)])
+
+            self.assertTrue(host.request('NEW_GAME', {'game_id': 1})['success'])
+            self.assertEqual(host.request('GET_PARTICIPANT_TRADES', target, game_id=1)['error']['code'], 'GAME_CHANGED')
+            self.assertEqual(host.request('GET_PARTICIPANT_TRADES', target)['data']['trades'], [])
+
     def test_isolation_host_transfer_and_final_ranking(self):
         """같은 방의 권한·공동 순위와 독립 시장의 수명 주기를 확인한다."""
         with self.client() as host, self.client() as guest, self.client() as other:

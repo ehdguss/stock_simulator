@@ -38,6 +38,13 @@ class MarketConnection:
         """Bot 추가·중지·재개 요청을 기존 TCP 세션의 작업 큐로 전달한다."""
         self.submit(kind, data, game_id)
 
+    def fetch_participant_trades(self, participant_id: str, cursor: int | None, game_id: int) -> queue.Queue:
+        """현재 세션으로 체결 기록을 요청하고 조회 창 전용 응답 큐를 반환한다."""
+        response = queue.Queue()
+        data = {'participant_id': participant_id, 'cursor': cursor}
+        self.commands.put(('GET_PARTICIPANT_TRADES', (data, game_id, response)))
+        return response
+
     def submit(self, kind: str, data: dict | None = None, game_id: int | None = None) -> None:
         """사용자가 명령을 만든 게임 번호를 큐에 함께 보존한다."""
         self.commands.put((kind, dict(data or {}), game_id))
@@ -96,6 +103,12 @@ class MarketConnection:
                 elif kind == 'LEAVE_ROOM':
                     self._request(kind)
                     return
+                elif kind == 'GET_PARTICIPANT_TRADES':
+                    params, game_id, response = data
+                    try:
+                        response.put((self._request(kind, params, game_id), None))
+                    except RuntimeError as error:
+                        response.put((None, str(error)))
                 else:
                     event = ('game' if kind in ('START_GAME', 'PAUSE_GAME', 'RESUME_GAME', 'END_GAME', 'NEW_GAME') else
                              'bot' if kind in ('ADD_BOT', 'SET_BOT_ACTIVE', 'STOP_ALL_BOTS') else 'order')

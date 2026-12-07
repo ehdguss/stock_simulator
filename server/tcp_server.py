@@ -24,11 +24,13 @@ class TradingServer:
         self.market = market
         self.bots = BotManager(market, bot_settings)
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        address_option = getattr(socket, 'SO_EXCLUSIVEADDRUSE', socket.SO_REUSEADDR)
+        self.socket.setsockopt(socket.SOL_SOCKET, address_option, 1)
         try:
             self.socket.bind((host, port))
             self.socket.listen(32)
-        except OSError:
+            self.results = Results(results_path) if results_path is not None else None
+        except (OSError, sqlite3.Error):
             self.socket.close()
             raise
         self.socket.settimeout(0.2)
@@ -42,7 +44,6 @@ class TradingServer:
         self.default_room = Room("default", market, self.bots)
         self.player_accounts = self.default_room.connected
         self.rooms = {}
-        self.results = Results(results_path) if results_path is not None else None
         self.session_rooms = {}
         self.worker = MarketWorker()
         self.bot_runner = BotRunner(self.worker, self)
@@ -228,9 +229,9 @@ class TradingServer:
                 raise MarketError('NOT_HOST', 'Only the room host can manage the game')
             if kind == 'PLACE_ORDER' and not market.game_status()['started']:
                 raise MarketError('GAME_NOT_STARTED', 'Wait for the host to start the game')
-        mutations = {'PLACE_ORDER', 'CANCEL_ORDER', 'START_GAME', 'PAUSE_GAME', 'RESUME_GAME',
-                     'END_GAME', 'ADD_BOT', 'SET_BOT_ACTIVE', 'STOP_ALL_BOTS'}
-        if kind in mutations and 'game_id' in request:
+        game_requests = {'PLACE_ORDER', 'CANCEL_ORDER', 'START_GAME', 'PAUSE_GAME', 'RESUME_GAME',
+                         'END_GAME', 'ADD_BOT', 'SET_BOT_ACTIVE', 'STOP_ALL_BOTS', 'GET_PARTICIPANT_TRADES'}
+        if kind in game_requests and 'game_id' in request:
             game_id = request['game_id']
             if type(game_id) is not int or game_id != market.game_id:
                 raise MarketError('GAME_CHANGED', 'A new game has started; refresh the current state first')
@@ -311,6 +312,11 @@ class TradingServer:
         elif kind == "GET_TRADES":
             result = [dict(t) for t in market.trades
                       if account_id in (t["buyer"], t["seller"])]
+        elif kind == 'GET_PARTICIPANT_TRADES':
+            participant_id = data.get('participant_id')
+            if not isinstance(participant_id, str) or participant_id not in room.members:
+                raise MarketError('PARTICIPANT_NOT_FOUND', 'Select a participant from this room')
+            result = market.participant_trades(participant_id, data.get('cursor'))
         else:
             raise MarketError("UNKNOWN_REQUEST", "Unknown request type")
         if kind in ('START_GAME', 'PAUSE_GAME', 'RESUME_GAME', 'END_GAME', 'NEW_GAME'):
